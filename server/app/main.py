@@ -30,7 +30,7 @@ log = logging.getLogger("wristvault")
 
 app = FastAPI(title="WristVault API", version="1.0.0")
 ROOT = Path(__file__).resolve().parents[2]
-ENCODER = ROOT / "encoder" / "zvd_stream_encoder.py"
+ENCODER = ROOT / "encoder" / "zvd5_stream_encoder.py"
 
 _cache_lock = threading.RLock()
 _mongo_client = None
@@ -678,27 +678,24 @@ def _encoder_command(source: Path, output_prefix: Path) -> list[str]:
         "--fps",
         str(_positive_int("ZVD_FPS", 6)),
         "--w",
-        str(_positive_int("ZVD_WIDTH", 160)),
+        str(_positive_int("ZVD_WIDTH", 240)),
         "--h",
-        str(_positive_int("ZVD_HEIGHT", 120)),
+        str(_positive_int("ZVD_HEIGHT", 160)),
         "--colors",
-        str(_positive_int("ZVD_COLORS", 16)),
+        str(_positive_int("ZVD_COLORS", 64)),
+        "--gop",
+        str(_positive_int("ZVD_GOP_FRAMES", 36)),
+        "--dither",
+        _env("ZVD_DITHER", "off") or "off",
         "--diff-thresh",
         str(_nonnegative_float("ZVD_DIFF_THRESH", 32.0)),
         "--residue-pct",
-        str(_nonnegative_float("ZVD_RESIDUE_PCT", 1.5)),
-        "--samples",
-        str(_positive_int("ZVD_PALETTE_SAMPLES", 32)),
+        str(_nonnegative_float("ZVD_RESIDUE_PCT", 4.5)),
+        "--block-err",
+        str(_nonnegative_float("ZVD_BLOCK_ERR", 20.0)),
         "--max-rects",
-        str(_positive_int("ZVD_MAX_RECTS", 240)),
+        str(_positive_int("ZVD_MAX_RECTS", 520)),
     ]
-    target_mb = _env("ZVD_TARGET_MB")
-    if target_mb:
-        try:
-            if float(target_mb) > 0:
-                command.extend(["--target-mb", target_mb])
-        except ValueError:
-            pass
     return command
 
 

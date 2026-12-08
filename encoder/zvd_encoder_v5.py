@@ -454,39 +454,69 @@ def _png_filter_scanlines(idx, depth):
             paeth.astype(np.uint8).tobytes()]
 
 
+def _png_rgb_scanlines(rgb, try_filters=True):
+    """Отфильтрованные сканлайны RGB8-картинки для всех 5 PNG-фильтров.
+    Предикторы используют ИСХОДНЫЕ байты (на декоде идёт обратная
+    реконструкция), bpp=3. Вариант без фильтров — только фильтр None."""
+    h, w, _ch = rgb.shape
+    a = rgb.astype(np.int16)
+    left = np.zeros_like(a)
+    left[:, 1:, :] = a[:, :-1, :]
+    up = np.zeros_like(a)
+    up[1:, :, :] = a[:-1, :, :]
+    upleft = np.zeros_like(a)
+    upleft[1:, 1:, :] = a[:-1, :-1, :]
+
+    def pack(ftype, filtered):
+        flat = filtered.reshape(h, w * 3)
+        rows = np.concatenate(
+            [np.full((h, 1), ftype, np.int16), flat], axis=1)
+        return rows.astype(np.uint8).tobytes()
+
+    scans = [pack(0, a)]
+    if not try_filters:
+        return scans
+    scans.append(pack(1, (a - left) % 256))
+    scans.append(pack(2, (a - up) % 256))
+    avg = (left.astype(np.int32) + up) // 2
+    scans.append(pack(3, (a - avg) % 256))
+    pp = left.astype(np.int32) + up - upleft
+    pa = np.abs(pp - left)
+    pb = np.abs(pp - up)
+    pc = np.abs(pp - upleft)
+    pred = np.where((pa <= pb) & (pa <= pc), left,
+                    np.where(pb <= pc, up, upleft))
+    scans.append(pack(4, (a - pred) % 256))
+    return scans
+
+
 def write_pal_png(idx_arr, pal888, path, try_filters=True):
-    """Палитровый PNG минимального размера: битглубина 1/2/4/8 по размеру
-    палитры, выбор лучшего строчного фильтра по факту сжатия zlib'ом.
-    PIL умеет только 8 бит и без фильтров — тут обычно минус 20-40%."""
+    """Ключевой PNG для часов: RGB8 (тип 2, битглубина 8), НЕ палитровый.
+
+    Раньше писался палитровый PNG минимальной битглубины (1/2/4/8 по размеру
+    палитры; при 16 цветах — 4 бита). Декодеры картинок Zepp OS (IMG/CANVAS)
+    по документации рассчитаны на 24/32-битные RGB PNG, и суб-8-битную
+    палитру на часах просто не отрисовывали: ключевые кадры не появлялись,
+    оставались только дельты поверх чёрного фона. RGB чуть крупнее, зато
+    открывается везде."""
     h, w = idx_arr.shape
     if COMPAT_V4:
         im = Image.frombytes('P', (w, h), np.ascontiguousarray(idx_arr).tobytes())
         im.putpalette([v for rgb in pal888 for v in rgb])
         im.save(path, optimize=True, compress_level=9)
         return os.path.getsize(path)
-    ncol = len(pal888)
-    depth = 8
-    if ncol <= 2:
-        depth = 1
-    elif ncol <= 4:
-        depth = 2
-    elif ncol <= 16:
-        depth = 4
-    scans = _png_filter_scanlines(np.ascontiguousarray(idx_arr), depth)
-    if not try_filters:
-        scans = scans[:1]
+    pal = np.asarray(pal888, dtype=np.uint8)
+    idx = np.clip(np.asarray(idx_arr), 0, len(pal) - 1)
+    rgb = pal[idx]  # (h, w, 3)
+    scans = _png_rgb_scanlines(rgb, try_filters=try_filters)
     best = None
-    for t, raw in enumerate(scans):
+    for raw in scans:
         idat = zlib.compress(raw, 9)
         if best is None or len(idat) < best[0]:
             best = (len(idat), idat)
     idat = best[1]
     out = bytearray(b'\x89PNG\r\n\x1a\n')
-    out += _png_chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, depth, 3, 0, 0, 0))
-    plte = bytearray()
-    for rgb in pal888:
-        plte += bytes(rgb)
-    out += _png_chunk(b'PLTE', bytes(plte))
+    out += _png_chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
     out += _png_chunk(b'IDAT', idat)
     out += _png_chunk(b'IEND', b'')
     with open(path, 'wb') as f:
