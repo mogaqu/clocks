@@ -1,0 +1,19 @@
+{
+  "name": "wristvault-watch",
+  "version": "1.0.3",
+  "private": true,
+  "description": "WristVault Zepp OS app for Amazfit T-Rex 3",
+  "main": "app.js",
+  "scripts": {
+    "build": "npx --yes --package=@zeppos/zeus-cli@1.10.3 --package=zeppos-app-utils@1.0.0 zeus build",
+    "preview": "npx --yes --package=@zeppos/zeus-cli@1.10.3 --package=zeppos-app-utils@1.0.0 zeus preview",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@zeppos/zml": "^0.0.9"
+  },
+  "devDependencies": {
+    "@zeppos/device-types": "^3.0.0"
+  }
+}
