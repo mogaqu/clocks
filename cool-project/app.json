@@ -1,0 +1,59 @@
+{
+  "configVersion": "v3",
+  "app": {
+    "appId": 28391,
+    "appName": "WristVault",
+    "appType": "app",
+    "version": {
+      "code": 9,
+      "name": "1.1.0"
+    },
+    "icon": "icon.png",
+    "vender": "zepp",
+    "description": "Password-protected video gallery for Amazfit T-Rex 3"
+  },
+  "permissions": [
+    "data:os.device.info",
+    "device:os.ble"
+  ],
+  "runtime": {
+    "apiVersion": {
+      "compatible": "3.0.0",
+      "target": "3.0.0",
+      "minVersion": "3.0"
+    }
+  },
+  "targets": {
+    "gt": {
+      "module": {
+        "page": {
+          "pages": [
+            "page/index",
+            "page/password",
+            "page/gallery",
+            "page/player"
+          ]
+        },
+        "app-side": {
+          "path": "app-side/index"
+        },
+        "setting": {
+          "path": "setting/index"
+        }
+      },
+      "platforms": [
+        {
+          "st": "r",
+          "dw": 480
+        }
+      ],
+      "designWidth": 480
+    }
+  },
+  "i18n": {
+    "en-US": {
+      "appName": "WristVault"
+    }
+  },
+  "defaultLanguage": "en-US"
+}
