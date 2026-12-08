@@ -1,1 +1,0 @@
-"""WristVault API service."""
