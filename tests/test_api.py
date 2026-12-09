@@ -182,6 +182,14 @@ class ApiTests(unittest.TestCase):
             Path(str(output_prefix) + ".zvd").write_bytes(b"synthetic encoded output")
             return type("Result", (), {"returncode": 0, "stderr": ""})()
 
+        tempdirs = []
+        real_tempdir = main.tempfile.TemporaryDirectory
+
+        def recording_tempdir(**kwargs):
+            tempdir = real_tempdir(**kwargs)
+            tempdirs.append(tempdir.name)
+            return tempdir
+
         job_id = "c" * 32
         job = {
             "jobId": job_id,
@@ -196,7 +204,7 @@ class ApiTests(unittest.TestCase):
             main, "_store_zvd", return_value={"id": "video-1", "title": "Episode", "sizeBytes": 123}
         ) as store_video, patch.object(main, "_delete_source_object") as delete_source, patch.object(
             main, "_send_telegram_message"
-        ):
+        ), patch.object(main.tempfile, "TemporaryDirectory", side_effect=recording_tempdir):
             main._process_job(job)
 
         self.assertEqual(updates[0][0], {"jobId": job_id})
@@ -204,6 +212,9 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(updates[0][1]["$set"]["videoId"], "video-1")
         self.assertEqual(store_video.call_args.args[2], "admin-upload")
         delete_source.assert_called_once_with(job["sourceFileId"])
+        # После конвертации на диске сервера не должно оставаться ни источника, ни .zvd.
+        self.assertEqual(len(tempdirs), 1)
+        self.assertFalse(Path(tempdirs[0]).exists())
 
     def test_admin_job_status_requires_key_and_returns_job(self):
         job_id = "b" * 32

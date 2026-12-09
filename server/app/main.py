@@ -716,7 +716,10 @@ def _process_job(job: dict) -> None:
         known_size = int(job.get("fileSize") or 0)
         if known_size > max_source:
             raise RuntimeError("Video is larger than the configured source limit")
-        with tempfile.TemporaryDirectory(prefix="wristvault-job-") as directory:
+        # Исходник MP4 и результат энкодера нужны только до сохранения GridFS:
+        # каталог удаляется сразу после _store_zvd (и при ошибке), чтобы видео
+        # не оставалось на диске сервера.
+        with tempfile.TemporaryDirectory(prefix="wristvault-job-", ignore_cleanup_errors=True) as directory:
             folder = Path(directory)
             source = folder / "source.mp4"
             if source_type == "admin-upload":
