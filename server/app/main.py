@@ -695,6 +695,10 @@ def _encoder_command(source: Path, output_prefix: Path) -> list[str]:
         str(_nonnegative_float("ZVD_BLOCK_ERR", 20.0)),
         "--max-rects",
         str(_positive_int("ZVD_MAX_RECTS", 520)),
+        # Только защищённый профиль (нижние строки субтитров) строит дельты
+        # ЗАМЕНОЙ снимка, а не поверх предыдущего кадра.
+        "--subtitle-band-pct",
+        _env("ZVD_SUBTITLE_BAND_PCT", "20") or "20",
     ]
     return command
 

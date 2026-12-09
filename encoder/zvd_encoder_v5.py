@@ -188,7 +188,8 @@ def iter_video(path, target_fps):
     cap.release()
 
 
-def fit_to_target(img, tw, th, keep_subs, subs_lift=0, subs_trim=0, sharp=False):
+def fit_to_target(img, tw, th, keep_subs, subs_lift=0, subs_trim=0, sharp=False,
+                  *, detail_start=None):
     """Вписываем кадр в (tw, th).
 
     keep_subs/subs_lift — чёрная полоса снизу (px ЭКРАНА): субтитры остаются
@@ -198,6 +199,8 @@ def fit_to_target(img, tw, th, keep_subs, subs_lift=0, subs_trim=0, sharp=False)
     ОСТОРОЖНО: если субтитры двухстрочные, большой trim подрежет вторую.
     sharp — вместо смягчающего SMOOTH лёгкая нерезкая маска: резче, но шум
     виднее (больше блоков 2x2 и размер).
+    detail_start — первая строка, для которой используется Lanczos без
+    дополнительного сглаживания, если она выше нижней чёрной полосы.
     """
     img = img.convert('RGB')
     if keep_subs and subs_trim > 0:
@@ -219,11 +222,17 @@ def fit_to_target(img, tw, th, keep_subs, subs_lift=0, subs_trim=0, sharp=False)
         # узкий источник: режем верх, низ (с субтитрами) сохраняем
         top = h - new_h if keep_subs else max(0, (h - new_h) // 2)
         img = img.crop((0, top, w, top + new_h))
-    img = img.resize((tw, inner_th), Image.BILINEAR)
+    resized = img.resize((tw, inner_th), Image.BILINEAR)
     if sharp:
-        img = img.filter(ImageFilter.UnsharpMask(radius=1, percent=60, threshold=3))
+        resized = resized.filter(ImageFilter.UnsharpMask(radius=1, percent=60, threshold=3))
     else:
-        img = img.filter(ImageFilter.SMOOTH)
+        resized = resized.filter(ImageFilter.SMOOTH)
+    if detail_start is not None and detail_start < inner_th:
+        details = img.resize((tw, inner_th), Image.Resampling.LANCZOS)
+        if sharp:
+            details = details.filter(ImageFilter.UnsharpMask(radius=1, percent=60, threshold=3))
+        resized.paste(details.crop((0, detail_start, tw, inner_th)), (0, detail_start))
+    img = resized
     if band > 0:
         canvas = Image.new('RGB', (tw, th), (0, 0, 0))
         canvas.paste(img, (0, 0))
@@ -271,7 +280,7 @@ def _kmeans_refine(px, centers, iters, snap=False):
 
 
 def build_palette(frame_iter, tw, th, colors, max_samples=48, kmeans_iters=4,
-                  boost=2):
+                  boost=2, boost_mask_fn=None):
     """Глобальная палитра: медианный срез по мозаике сэмплов, затем
     k-means дообучение. Медианный срез часто «промахивается» мимо тёмных
     градиентов и кожи; k-means по пикселям сэмплов ту же ёмкость палитры
@@ -293,14 +302,29 @@ def build_palette(frame_iter, tw, th, colors, max_samples=48, kmeans_iters=4,
         mosaic.paste(fr, ((i % cols) * tw, (i // cols) * th))
     q = mosaic.quantize(colors=colors, method=Image.MEDIANCUT, dither=Image.Dither.NONE)
     pal = q.getpalette()[: colors * 3]
-    rgbs = [tuple(pal[i * 3 : i * 3 + 3]) for i in range(colors)]
+    # Совсем плоская картинка даёт меньше цветов, чем запрошено: палитра
+    # добивается повтором (раньше k-means получал рваный список центров).
+    rgbs = [tuple(pal[i * 3 : i * 3 + 3]) for i in range(colors) if i * 3 + 2 < len(pal)]
+    if not rgbs:
+        rgbs = [(0, 0, 0)]
+    while len(rgbs) < colors:
+        rgbs.append(rgbs[-1])
 
     px = None
     if kmeans_iters > 0 or boost > 0:
         pool = []
         for fr in samples:
             a = np.asarray(fr, dtype=np.uint8)
-            pool.append(a[::2, ::2].reshape(-1, 3))
+            small = a[::2, ::2].copy()
+            # boost_mask_fn(height) -> row от которой пиксели важнее: им
+            # ставим наибольший вес (площадь строки ×3), чтобы k-means
+            # отдал им больше центров
+            if boost_mask_fn is not None:
+                start = boost_mask_fn(small.shape[0])
+                if start < small.shape[0]:
+                    tile = np.repeat(small[start:], 3, axis=0)
+                    small = np.concatenate([small, tile], axis=0)
+            pool.append(small.reshape(-1, 3))
         px = np.concatenate(pool, axis=0).astype(np.float32)
         if px.shape[0] > 60000:
             px = px[:: px.shape[0] // 60000 + 1]
@@ -454,7 +478,7 @@ def _png_filter_scanlines(idx, depth):
             paeth.astype(np.uint8).tobytes()]
 
 
-def _png_rgb_scanlines(rgb, try_filters=True):
+def _png_rgb_scanlines(rgb, try_filters=True, *, adaptive=False):
     """Отфильтрованные сканлайны RGB8-картинки для всех 5 PNG-фильтров.
     Предикторы используют ИСХОДНЫЕ байты (на декоде идёт обратная
     реконструкция), bpp=3. Вариант без фильтров — только фильтр None."""
@@ -487,6 +511,14 @@ def _png_rgb_scanlines(rgb, try_filters=True):
     pred = np.where((pa <= pb) & (pa <= pc), left,
                     np.where(pb <= pc, up, upleft))
     scans.append(pack(4, (a - pred) % 256))
+    if adaptive:
+        # PNG permits a different filter per row. Try that alternative in
+        # addition to the uniform filters so it can only reduce the PNG size.
+        row_bytes = w * 3 + 1
+        rows = np.frombuffer(b''.join(scans), dtype=np.uint8).reshape(5, h, row_bytes)
+        values = rows[:, :, 1:].astype(np.int16)
+        scores = np.minimum(values, 256 - values).sum(axis=2)
+        scans.append(rows[scores.argmin(axis=0), np.arange(h)].tobytes())
     return scans
 
 

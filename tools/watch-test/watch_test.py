@@ -4,10 +4,11 @@
 
 Что делает:
   1) Кодирует входное видео в .zvd тем же энкодером и профилем T2, что
-     использует сервер (240x160, 6 fps, 64 цвета/GOP, GOP=36, без дизеринга).
+     использует сервер (240x160, 6 fps, 64 цвета/GOP, GOP=36, без дизеринга,
+     с повышенной детализацией нижних 20% кадра).
   2) Декодирует получившийся .zvd обратно симулятором плеера с часов
      (палитры по GOP, BLOCK-ключи, дельты, PNG-ключи) и пишет превью-MP4:
-     картинка увеличена x2 (480x320 — как на экране часов), fps как в .zvd.
+     размер видео соответствует плееру T-Rex 3, fps берётся из .zvd.
      Звука нет — на часах его тоже нет, .zvd хранит только картинку.
 
 Быстрый тест одного минутного куска (не кодировать всю серию):
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import math
 import os
 import struct
 import subprocess
@@ -41,7 +43,9 @@ DEF_MAX_RECTS = 520
 DEF_DIFF_THRESH = 32.0
 DEF_RESIDUE_PCT = 4.5
 DEF_BLOCK_ERR = 20.0
+DEF_SUBTITLE_BAND_PCT = 20
 DEF_DITHER = "off"
+KEY_RELATIVE_DELTAS = 1
 
 
 def _reconfigure_stdout() -> None:
@@ -100,6 +104,7 @@ def parse_header(data: bytes) -> dict:
     pal565 = struct.unpack_from("<%dH" % pal_count, data, 24) if pal_count else ()
     return {
         "version": version,
+        "key_relative_deltas": version == 5 and bool(data[7] & KEY_RELATIVE_DELTAS),
         "fps": fps,
         "w": w,
         "h": h,
@@ -137,6 +142,7 @@ class ZvdPreviewDecoder:
         self.data = self.path.read_bytes()
         hdr = parse_header(self.data)
         self.version = hdr["version"]
+        self.key_relative_deltas = hdr["key_relative_deltas"]
         self.fps = hdr["fps"] or 6
         self.w = hdr["w"]
         self.h = hdr["h"]
@@ -146,6 +152,7 @@ class ZvdPreviewDecoder:
         self.header_size = hdr["header_size"]
         self.palette = palette565_to_888(hdr["palette565"])
         self.base = np.zeros((self.h, self.w), dtype=np.uint8)
+        self.png_base = None
         # префикс для внешних PNG-ключей старых ZVD4 (имя_без_расширения)
         self.sidecar_prefix = str(self.path.with_suffix(""))
 
@@ -301,7 +308,13 @@ class ZvdPreviewDecoder:
                 png_len, = struct.unpack_from("<I", p, off)
                 png = p[off + 4: off + 4 + png_len]
                 rgb = np.asarray(Image.open(io.BytesIO(png)).convert("RGB"))
-                self.base = self._rgb_to_indices(rgb)
+                if self.key_relative_deltas:
+                    if rgb.shape[:2] != (self.h, self.w):
+                        rgb = np.asarray(Image.fromarray(rgb).resize((self.w, self.h), Image.NEAREST))
+                    self.png_base = rgb
+                    self.base.fill(255)
+                else:
+                    self.base = self._rgb_to_indices(rgb)
             elif ctype == self.CHUNK_PAN:
                 png_idx, png_w, png_h, vx, vy = struct.unpack_from("<HHHHH", p, 0)
                 vx = vx - 0x10000 if vx >= 0x8000 else vx
@@ -317,24 +330,42 @@ class ZvdPreviewDecoder:
             elif ctype == self.CHUNK_BLOCK:
                 self._apply_block(p, 0)
             elif ctype == self.CHUNK_DELTA:
+                if self.key_relative_deltas:
+                    self.base.fill(255)
                 self._apply_delta(p, 0)
             elif ctype == self.CHUNK_EMPTY:
                 pass
             else:
                 raise ValueError("неизвестный тип чанка ZVD: %d" % ctype)
 
-            yield self.palette[self.base]
+            if self.key_relative_deltas:
+                if self.png_base is None:
+                    raise ValueError("кадр ZVD без PNG-ключа")
+                rgb = self.png_base.copy()
+                overlay = self.base != 255
+                rgb[overlay] = self.palette[self.base[overlay]]
+                yield rgb
+            else:
+                yield self.palette[self.base]
 
 
-def write_preview(zvd_path: Path, out_mp4: Path, scale: int = 2, fps_override: int = 0,
+def preview_dimensions(width: int, height: int, scale: int | None, round_fit: bool) -> tuple[int, int]:
+    if scale is None:
+        factor = min(2, 476 / math.hypot(width, height)) if round_fit else 2
+    else:
+        factor = scale
+    # MP4 encoders require even dimensions. Use the same scale as the watch.
+    return tuple(max(2, 2 * int(value * factor / 2 + 0.5)) for value in (width, height))
+
+
+def write_preview(zvd_path: Path, out_mp4: Path, scale: int | None = None, fps_override: int = 0,
                   poster_path: Path | None = None) -> int:
-    """Декодирует .zvd в MP4-превью (x{scale} nearest, как экран часов)."""
+    """Декодирует .zvd в MP4-превью с размером видео как на часах."""
     import cv2
-    import numpy as np
 
     dec = ZvdPreviewDecoder(zvd_path)
     fps = fps_override or dec.fps or 6
-    out_w, out_h = dec.w * scale, dec.h * scale
+    out_w, out_h = preview_dimensions(dec.w, dec.h, scale, dec.key_relative_deltas)
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(out_mp4), fourcc, float(fps), (out_w, out_h))
     if not writer.isOpened():
@@ -346,10 +377,7 @@ def write_preview(zvd_path: Path, out_mp4: Path, scale: int = 2, fps_override: i
     count = 0
     try:
         for rgb in dec.frames_rgb():
-            if scale == 1:
-                big = rgb
-            else:
-                big = np.repeat(np.repeat(rgb, scale, axis=0), scale, axis=1)
+            big = cv2.resize(rgb, (out_w, out_h), interpolation=cv2.INTER_NEAREST_EXACT)
             bgr = cv2.cvtColor(big, cv2.COLOR_RGB2BGR)
             writer.write(bgr)
             if poster_path is not None and count == poster_at:
@@ -398,6 +426,7 @@ def run_encode(input_path: Path, out_prefix: Path, args) -> None:
         "--diff-thresh", str(args.diff_thresh),
         "--residue-pct", str(args.residue_pct),
         "--block-err", str(args.block_err),
+        "--subtitle-band-pct", str(args.subtitle_band_pct),
     ]
     if args.exact_keys:
         cmd.append("--exact-keys")
@@ -461,8 +490,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out-dir", help="куда складывать .zvd и превью (по умолчанию — папка видео)")
     ap.add_argument("--out-prefix", help="префикс выходных файлов (по умолчанию <имя>-watch рядом с видео)")
     ap.add_argument("--no-preview", action="store_true", help="не делать превью-MP4")
-    ap.add_argument("--scale", type=int, default=2, choices=[1, 2, 3, 4],
-                    help="увеличение превью (2 = 480x320, как экран часов)")
+    ap.add_argument("--scale", type=int, choices=[1, 2, 3, 4],
+                    help="увеличение превью (по умолчанию размер видео на часах)")
     ap.add_argument("--preview-fps", type=int, default=0,
                     help="fps превью-MP4; 0 = fps из .zvd (обычно 6)")
     ap.add_argument("--keep-segment", action="store_true", help="не удалять временный сегмент")
@@ -476,6 +505,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--diff-thresh", type=float, default=DEF_DIFF_THRESH)
     ap.add_argument("--residue-pct", type=float, default=DEF_RESIDUE_PCT)
     ap.add_argument("--block-err", type=float, default=DEF_BLOCK_ERR)
+    ap.add_argument("--subtitle-band-pct", type=int, default=DEF_SUBTITLE_BAND_PCT,
+                    help="высота полосы субтитров в процентах кадра (0 — выключить)")
     ap.add_argument("--dither", choices=["off", "fs", "bayer"], default=DEF_DITHER)
     ap.add_argument("--exact-keys", action="store_true", help="точные RGB-ключи (качественнее, больше файл)")
     ap.add_argument("--limit", type=int, default=0, help="закодировать только первые N кадров")
@@ -565,7 +596,8 @@ def main() -> int:
         print("  maxRects:  %d, maxChunk: %d байт" % (hdr["max_rects"], hdr["max_chunk"]))
 
         if not args.no_preview:
-            print("\nДелаю превью «как на часах» (%dx%d)... " % (hdr["w"] * args.scale, hdr["h"] * args.scale))
+            size = preview_dimensions(hdr["w"], hdr["h"], args.scale, hdr["key_relative_deltas"])
+            print("\nДелаю превью (%dx%d)... " % size)
             n = write_preview(zvd_path, preview_path, scale=args.scale,
                               fps_override=args.preview_fps, poster_path=poster_path)
             print("  превью: %s (%d кадров)" % (preview_path, n))

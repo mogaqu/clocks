@@ -4,16 +4,16 @@
 Чем отличается от ZVD-4 (zvd_stream_encoder.py):
 - одна глобальная палитра на весь ролик заменена палитрами по GOP
   (6 секунд): тёмная сцена и светлая больше не делят 32 цвета пополам;
-- первый кадр GOP — точный RGB PNG-ключ (не квантованный), остальные
-  кадры GOP описываются дельтами в локальной палитре;
+- первый кадр GOP — полноразмерный RGB PNG-ключ, остальные кадры GOP
+  описываются дельтами в локальной палитре;
 - внутри GOP вместо дорогого PNG на каждый второй кадр (как было при
   residue-trigger) сначала пробуется BLOCK-ключ в палитре GOP — он
   дешевле PNG, рисуется мгновенно прямоугольниками и не требует
   записи файла на часах; PNG остаётся последним средством;
 - палитра едет в заголовке каждого ключевого чанка (INLINE_PNG/BLOCK),
   поэтому перемотка на любой ключ самодостаточна по цвету;
-- упорядоченный дизеринг (Bayer) по умолчанию: градиенты и тёмные
-  сцены выглядят заметно честнее при том же числе цветов.
+- нижняя полоса по умолчанию сохраняет чёткие субтитры: без сглаживания
+  при подгонке, дизеринга, пропущенных изменений и снижения разрешения.
 
 Формат ZVD5: фиксированный заголовок 152 байта (24 + 64*2, палитра
 первого GOP + нулевой хвост), чанки как в ZVD4 плюс тип 6 = BLOCK
@@ -34,6 +34,7 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 
 import numpy as np
+from PIL import Image
 
 try:
     import zvd_encoder_v5 as core
@@ -48,6 +49,15 @@ except Exception:
     pass
 
 HEADER_SIZE = 24 + 64 * 2  # фиксированный заголовок ZVD5
+DEFAULT_SUBTITLE_BAND_PCT = 20
+
+
+def subtitle_start(height, args):
+    percent = getattr(args, "subtitle_band_pct", DEFAULT_SUBTITLE_BAND_PCT)
+    if percent == 0:
+        return height
+    lift = min(getattr(args, "subs_lift", 0), height // 4) if getattr(args, "keep_subs", True) else 0
+    return (height - max(0, lift)) * (100 - percent) // 100
 
 
 def png_bytes(rgb_arr: np.ndarray) -> bytes:
@@ -55,7 +65,7 @@ def png_bytes(rgb_arr: np.ndarray) -> bytes:
     rgb = np.ascontiguousarray(rgb_arr, dtype=np.uint8)
     h, w, _ = rgb.shape
     best = None
-    for raw in core._png_rgb_scanlines(rgb, try_filters=True):
+    for raw in core._png_rgb_scanlines(rgb, try_filters=True, adaptive=True):
         idat = zlib.compress(raw, 9)
         if best is None or len(idat) < len(best):
             best = idat
@@ -95,11 +105,11 @@ class Writer5:
         if ctype in (1, 2, 6):
             self.stats["rects_max"] = max(self.stats["rects_max"], self._last_rects)
 
-    def finish(self, w, h, fps, frames, first_pal565) -> None:
+    def finish(self, w, h, fps, frames, first_pal565, *, overlay_deltas=False) -> None:
         self.f.seek(0)
         hdr = bytearray()
         hdr += b"ZVD5"
-        hdr += bytes([5, 1, min(255, fps), 0])
+        hdr += bytes([5, 1, min(255, fps), int(overlay_deltas)])
         hdr += struct.pack("<HH", w, h)
         hdr += struct.pack("<I", frames)
         hdr += struct.pack("<HH", self.stats["rects_max"], len(first_pal565))
@@ -125,17 +135,31 @@ def fitted_frames(path: str, args, tw: int, th: int):
             args.subs_lift,
             args.subs_trim,
             args.sharp,
+            detail_start=subtitle_start(th, args),
         )
 
 
-def build_local_palette(frames, colors: int, kmeans_iters: int):
-    """Палитра одного GOP: медианный срез + k-means по кадрам GOP,
-    финальная привязка к RGB565 и дедуп (как в потоковом энкодере)."""
+def build_local_palette(frames, colors: int, kmeans_iters: int, detail_start=None):
+    """GOP palette with extra weight on the subtitle band.
+
+    core.build_palette itself weights the subtitle rows (boost_mask_fn), so the
+    band is no longer blended as a separate pasted tile: the exact rows line up
+    with the frame and k-means gets more sample pixels there.
+    """
+    width, height = frames[0].size
+    if detail_start is None:
+        detail_start = height * (100 - DEFAULT_SUBTITLE_BAND_PCT) // 100
+    protected = detail_start < height
+    # build_palette берёт каждый 2-й пиксель (a[::2,::2]) и весу требует
+    # row уже в его масштабе
     rgbs, _ = core.build_palette(
-        iter(frames), frames[0].width, frames[0].height, colors,
+        iter(frames), width, height, colors,
         max_samples=48, kmeans_iters=kmeans_iters, boost=2,
+        boost_mask_fn=(lambda sample_h: max(0, min(sample_h - 1, detail_start // 2))) if protected else None,
     )
-    pal565_all, _ = core.snap_to_rgb565(rgbs)
+    pal565_all, snapped = core.snap_to_rgb565(rgbs)
+    if protected:
+        rgbs = snapped
     seen = set()
     pal888, pal565 = [], []
     for rgb, value in zip(rgbs, pal565_all):
@@ -146,27 +170,96 @@ def build_local_palette(frames, colors: int, kmeans_iters: int):
     return pal888, pal565
 
 
+def encode_overlays(frames, key, raw_key_band, pal_rgb565, palette, pal_head,
+                    dist_lut, writer, args, detail_start):
+    """Encode replacement overlays on an immutable PNG until a new key."""
+    residue_limit = max(200, int(key.size * args.residue_pct / 100.0))
+    last_overlay = b"\x00"
+    for idx in frames:
+        dist = dist_lut[idx, key]
+        band_changes = idx[detail_start:] != key[detail_start:]
+        if raw_key_band is not None:
+            band_changes = (pal_rgb565[idx[detail_start:]] != raw_key_band).any(axis=2)
+
+        overlay = None
+        significant = dist > args.diff_thresh
+        significant[detail_start:] = band_changes
+        if np.count_nonzero(significant) <= key.size * 0.55:
+            for multiplier in (1.0, 1.7, 2.9, 5.0, 8.0, 13.0):
+                mask = core.remove_isolated(core.remove_isolated(dist > args.diff_thresh * multiplier))
+                mask[detail_start:] = band_changes
+                if np.count_nonzero(significant & ~mask) > residue_limit:
+                    break
+                parts, rects = core.build_delta_parts(idx, mask, args)
+                if rects <= args.max_rects:
+                    overlay = core.delta_payload(parts)
+                    break
+
+        if overlay == last_overlay:
+            writer.chunk(core.CHUNK_EMPTY)
+            continue
+        if overlay is not None:
+            writer._last_rects = rects
+            writer.chunk(core.CHUNK_DELTA, overlay)
+            last_overlay = overlay
+            continue
+
+        # Store the least expensive full-size PNG. The second candidate
+        # averages only the upper rows, leaving the subtitle rows intact.
+        png = png_bytes_from_idx(idx, palette)
+        key = idx
+        if detail_start:
+            blocks, _, _ = core.blockify(idx, 2, len(palette), palette, args.block)
+            soft_key = np.repeat(np.repeat(blocks, 2, axis=0), 2, axis=1)
+            soft_key[detail_start:] = idx[detail_start:]
+            soft_png = png_bytes_from_idx(soft_key, palette)
+            if len(soft_png) < len(png):
+                png, key = soft_png, soft_key
+        writer.chunk(core.CHUNK_INLINE_PNG, pal_head + struct.pack("<I", len(png)) + png)
+        last_overlay = b"\x00"
+        raw_key_band = None
+
+
 def encode_gop(frames, writer: Writer5, args, tw: int, th: int):
     """Кодирует один GOP; возвращает палитру GOP (RGB565 список)."""
-    pal888, pal565 = build_local_palette(frames, args.colors, args.kmeans)
+    detail_start = subtitle_start(th, args)
+    protected = detail_start < th
+    pal888, pal565 = build_local_palette(frames, args.colors, args.kmeans, detail_start)
     pal_img = core.make_palette_img(pal888)
     dist_lut = core.make_dist_lut(pal888)
     pal_head = palette_header(pal565)
-    idx_frames = [
-        core.quantize_frame(f, pal_img, tw, th, args.dither) for f in frames
-    ]
+    idx_frames = []
+    for frame in frames:
+        idx = core.quantize_frame(frame, pal_img, tw, th, args.dither)
+        if protected and args.dither != "off":
+            band = frame.crop((0, detail_start, tw, th))
+            idx[detail_start:] = core.quantize_frame(band, pal_img, tw, th - detail_start)
+        idx_frames.append(idx)
 
     # Первый кадр GOP — RGB-ключ. По умолчанию квантованный в палитру GOP
     # (плоские цвета жмутся в разы лучше точного RGB с градиентами/шумом,
     # а дельты всё равно идут в квантованном пространстве); --exact-keys
     # пишет точный кадр оригинала ценой +50% к размеру файла.
+    raw_key_band = None
+    rgb565_mask = np.array([248, 252, 248], dtype=np.uint8)
+    pal_rgb565 = np.asarray(pal888, dtype=np.uint8) & rgb565_mask
     if getattr(args, 'exact_keys', False):
-        png = png_bytes(np.asarray(frames[0]))
+        first_rgb = np.asarray(frames[0])
+        png = png_bytes(first_rgb)
+        if protected:
+            # The PNG background can contain colors outside the GOP palette.
+            # Track the actual RGB565 pixels until a frame repaints them.
+            raw_key_band = first_rgb[detail_start:] & rgb565_mask
     else:
         png = png_bytes_from_idx(idx_frames[0], pal888)
     writer._last_rects = 0
     writer.chunk(5, pal_head + struct.pack("<I", len(png)) + png)
     base = idx_frames[0]
+    if protected:
+        encode_overlays(idx_frames[1:], base, raw_key_band, pal_rgb565, pal888, pal_head,
+                        dist_lut, writer, args, detail_start)
+        return pal565
+
     frames_since_key = 0
     residue_limit = max(200, int(tw * th * (args.residue_pct / 100.0)))
 
@@ -217,66 +310,41 @@ def encode_gop(frames, writer: Writer5, args, tw: int, th: int):
             payload = core.delta_payload(parts)
             writer._last_rects = rects
             writer.chunk(core.CHUNK_DELTA, payload)
-            visible = base.copy()
-            visible[mm] = idx[mm]
-            base = visible
+            base = simulated
             frames_since_key += 1
             emitted = True
             break
         if emitted:
             continue
 
-        # BLOCK-ключ против PNG-ключа. Раньше блок выбирался только по
-        # размеру — и на детальных кадрах получалась мозаика 8x8.
-        # Теперь блок допустим только в размере 2 или 4 и только если
-        # ошибка его реконструкции в палитре мала; иначе — PNG-ключ
-        # в полном разрешении (он дороже, но кадр не разрушает).
         best_block = None
         for block_size in (2, 4, 8):
             blocks, gw, gh = core.blockify(idx, block_size, len(pal888), pal888, args.block)
-            ops, rects = core.pack_block_ops(blocks, gw, gh)
-            if rects > args.max_rects:
-                continue
             up = np.repeat(np.repeat(blocks, block_size, axis=0), block_size, axis=1)
             visible = np.zeros_like(idx)
             visible[: up.shape[0], : up.shape[1]] = up
-            err = float(dist_lut[idx, visible].mean())
-            if err <= args.block_err:
+            if float(dist_lut[idx, visible].mean()) > args.block_err:
+                continue
+            ops, rects = core.pack_block_ops(blocks, gw, gh)
+            if rects <= args.max_rects:
                 payload = pal_head + bytes([block_size, block_size]) + bytes(ops)
-                best_block = (payload, rects, blocks, block_size)
+                best_block = (payload, rects, visible)
                 break
-        png = png_bytes_from_idx(idx, pal888)
-        png_payload = pal_head + struct.pack("<I", len(png)) + png
-        # Мягкий ключ: PNG в половинном разрешении (blockify 2). Он в разы
-        # дешевле полного PNG, а недостающие детали добивают следующие
-        # дельты (база энкодера после мягкого ключа — апскейл блоков,
-        # ровно как видит зритель после растянутого IMG). Плеер мягкие
-        # ключи уже умеет: PNG тянется на весь видеопрямоугольник.
-        soft_blocks, _sgw, _sgh = core.blockify(idx, 2, len(pal888), pal888, args.block)
-        soft_png = png_bytes_from_idx(soft_blocks, pal888)
-        soft_payload = pal_head + struct.pack("<I", len(soft_png)) + soft_png
-        if best_block is None and len(soft_payload) < len(png_payload):
-            writer._last_rects = 0
-            writer.chunk(5, soft_payload)
-            up = np.repeat(np.repeat(soft_blocks, 2, axis=0), 2, axis=1)
-            visible = np.zeros_like(idx)
-            visible[: up.shape[0], : up.shape[1]] = up
-            base = visible
-            frames_since_key = 0
-            continue
+
         if best_block is not None:
             writer._last_rects = best_block[1]
             writer.chunk(6, best_block[0])
-            up = np.repeat(
-                np.repeat(best_block[2], best_block[3], axis=0), best_block[3], axis=1
-            )
-            visible = np.zeros_like(idx)
-            visible[: up.shape[0], : up.shape[1]] = up
-            base = visible
+            base = best_block[2]
         else:
-            writer._last_rects = 0
-            writer.chunk(5, png_payload)
+            png = png_bytes_from_idx(idx, pal888)
             base = idx
+            blocks, _, _ = core.blockify(idx, 2, len(pal888), pal888, args.block)
+            soft_png = png_bytes_from_idx(blocks, pal888)
+            if len(soft_png) < len(png):
+                png = soft_png
+                base = np.repeat(np.repeat(blocks, 2, axis=0), 2, axis=1)
+            writer._last_rects = 0
+            writer.chunk(5, pal_head + struct.pack("<I", len(png)) + png)
         frames_since_key = 0
 
     return pal565
@@ -302,6 +370,8 @@ def main() -> None:
     parser.add_argument("--block", choices=["avg", "mode"], default="avg")
     parser.add_argument("--exact-keys", action="store_true", help="GOP key = exact RGB frame (larger)")
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--subtitle-band-pct", type=int, default=DEFAULT_SUBTITLE_BAND_PCT,
+                        help="preserve fine detail in this bottom percentage of the output frame (0 disables)")
     parser.add_argument("--subs-lift", type=int, default=0)
     parser.add_argument("--subs-trim", type=int, default=0)
     parser.add_argument("--no-subs-crop", dest="keep_subs", action="store_false", default=True)
@@ -310,6 +380,8 @@ def main() -> None:
 
     if args.fps < 1 or args.fps > 12:
         parser.error("--fps must be in the range 1..12 for watch playback")
+    if not 0 <= args.subtitle_band_pct <= 100:
+        parser.error("--subtitle-band-pct must be in the range 0..100")
     if args.max_rects < 16 or args.max_rects > 576:
         parser.error("--max-rects must be in the range 16..576")
     args.regions = max(1, min(8, args.regions))
@@ -347,7 +419,7 @@ def main() -> None:
                 print("     encoded %d frames" % total)
         if total == 0:
             raise RuntimeError("No frames were encoded")
-        writer.finish(tw, th, args.fps, total, first_pal565)
+        writer.finish(tw, th, args.fps, total, first_pal565, overlay_deltas=bool(args.subtitle_band_pct))
     finally:
         if not writer.f.closed:
             writer.f.close()
