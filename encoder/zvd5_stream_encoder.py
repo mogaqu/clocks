@@ -4,21 +4,23 @@
 Чем отличается от ZVD-4 (zvd_stream_encoder.py):
 - одна глобальная палитра на весь ролик заменена палитрами по GOP
   (6 секунд): тёмная сцена и светлая больше не делят 32 цвета пополам;
-- первый кадр GOP — полноразмерный RGB PNG-ключ, остальные кадры GOP
-  описываются дельтами в локальной палитре;
-- внутри GOP вместо дорогого PNG на каждый второй кадр (как было при
-  residue-trigger) сначала пробуется BLOCK-ключ в палитре GOP — он
-  дешевле PNG, рисуется мгновенно прямоугольниками и не требует
-  записи файла на часах; PNG остаётся последним средством;
-- палитра едет в заголовке каждого ключевого чанка (INLINE_PNG/BLOCK),
-  поэтому перемотка на любой ключ самодостаточна по цвету;
+- первый кадр GOP — полный ключ, остальные кадры GOP описываются дельтами
+  в локальной палитре;
+- ключ — RLE по индексам палитры GOP (тип 6, сегментированный), без PNG:
+  часы рисуют его прямоугольниками на канвасе и не держат картинок в памяти
+  (PNG-ключи копились в памяти часов, см. README). Полоса субтитров всегда
+  по пикселю, верх уплотняется, только если не укладывается в --key-runs;
+- палитра едет в заголовке каждого ключевого чанка, поэтому перемотка на
+  любой ключ самодостаточна по цвету;
 - нижняя полоса по умолчанию сохраняет чёткие субтитры: без сглаживания
   при подгонке, дизеринга, пропущенных изменений и снижения разрешения.
 
 Формат ZVD5: фиксированный заголовок 152 байта (24 + 64*2, палитра
 первого GOP + нулевой хвост), чанки как в ZVD4 плюс тип 6 = BLOCK
-с заголовком палитры. INLINE_PNG (тип 5): [u16 palCount][палитра]
-[u32 pngLen][PNG RGB8]. Плеер 1.1.0 читает и старые ZVD4 файлы.
+с заголовком палитры [u16 palCount][палитра]. Тело типа 6 либо обычный
+блок [cw][ch][ops], либо сегментированный полный ключ [0][ub][u16 split]
+[ops верха на сетке ub][ops полосы 1x1]. INLINE_PNG (тип 5) — только для
+--exact-keys (legacy, картинки на часах).
 """
 from __future__ import annotations
 
@@ -84,6 +86,112 @@ def png_bytes_from_idx(idx, pal888) -> bytes:
 
 def palette_header(pal565) -> bytes:
     return struct.pack("<H", len(pal565)) + struct.pack("<%dH" % len(pal565), *pal565)
+
+
+DEFAULT_KEY_RUNS = 2000        # сколько прямоугольников можно на верх ключа
+KEY_UPPER_BLOCKS = (1, 2, 4, 8)  # ub верхней части ключа: пиксели, затем грубее
+
+
+def key_run_budget(args) -> int:
+    return int(getattr(args, "key_runs", DEFAULT_KEY_RUNS))
+
+
+def rle_key(idx, split, palette, pal_head, budget):
+    """Полный ключевой кадр без PNG: сегментированный чанк типа 6.
+
+    Тело: [0][ub][u16 split] + ops верхней части (сетка ub x ub, строки
+    [0, split)) + ops полосы субтитров (по пикселю, строки [split, H)).
+    Верх берётся самым мелким ub из KEY_UPPER_BLOCKS, при котором его
+    прямоугольников не больше budget; если ни один не влезает — самый
+    грубый. Полоса всегда точная.
+
+    Возвращает (payload, shown, ub, rects): shown — то, что увидят часы;
+    дельты следующих кадров строятся относительно него.
+    """
+    th, tw = idx.shape
+    split = max(0, min(th, int(split)))
+    upper = None
+    for ub in KEY_UPPER_BLOCKS:
+        if tw % ub or split % ub:
+            continue
+        if split == 0:
+            grid = np.zeros((0, tw), dtype=np.uint8)
+        elif ub == 1:
+            grid = np.ascontiguousarray(idx[:split], dtype=np.uint8)
+        else:
+            grid = core.blockify(idx[:split], ub, len(palette), palette, "avg")[0]
+        ops_up, rects_up = core.pack_block_ops(grid, grid.shape[1], grid.shape[0])
+        upper = (ub, grid, bytes(ops_up), rects_up)
+        if rects_up <= budget:
+            break
+    ub, grid, ops_up, rects_up = upper
+
+    band = np.ascontiguousarray(idx[split:], dtype=np.uint8)
+    ops_band, rects_band = b"", 0
+    if band.shape[0]:
+        packed, rects_band = core.pack_block_ops(band, tw, band.shape[0])
+        ops_band = bytes(packed)
+
+    shown_up = grid if ub == 1 else np.repeat(np.repeat(grid, ub, axis=0), ub, axis=1)
+    shown = np.vstack([shown_up, band]) if band.shape[0] else shown_up
+    payload = pal_head + bytes([0, ub]) + struct.pack("<H", split) + ops_up + ops_band
+    return payload, np.ascontiguousarray(shown, dtype=np.uint8), ub, rects_up + rects_band
+
+
+def decode_segmented_key(body: bytes, w: int, h: int) -> np.ndarray:
+    """Эталонный разбор тела полного ключа (после заголовка палитры)."""
+    if len(body) < 4 or body[0] != 0:
+        raise ValueError("не сегментированный ключ")
+    ub, split = body[1], body[2] | (body[3] << 8)
+    if ub < 1 or w % ub or split % ub or split > h:
+        raise ValueError("битая сетка ключа")
+    out = np.zeros((h, w), dtype=np.uint8)
+    q = 4
+
+    def next_op():
+        nonlocal q
+        if q + 1 >= len(body):
+            raise ValueError("ключ обрывается")
+        cnt, color = body[q], body[q + 1]
+        q += 2
+        return cnt, color
+
+    cols = w // ub
+    up_total = cols * (split // ub)
+    pos = 0
+    while pos < up_total:
+        cnt, color = next_op()
+        left = cnt
+        while left > 0 and pos < up_total:
+            col, row = pos % cols, pos // cols
+            line = min(cols - col, left)
+            out[row * ub:(row + 1) * ub, col * ub:(col + line) * ub] = color
+            pos += line
+            left -= line
+    band_total = w * (h - split)
+    pos = 0
+    while pos < band_total:
+        cnt, color = next_op()
+        left = cnt
+        while left > 0 and pos < band_total:
+            col, row = pos % w, pos // w
+            line = min(w - col, left)
+            out[split + row, col:col + line] = color
+            pos += line
+            left -= line
+    return out
+
+
+def emit_rle_key(writer, payload, ub, rects):
+    """Пишет ключ типа 6; его прямоугольники не идут в maxRects заголовка:
+    часы рисуют ключ на канвасе, пул виджетов нужен только дельтам."""
+    writer._last_rects = 0
+    writer.chunk(6, payload)
+    st = writer.stats
+    st["keys"] = st.get("keys", 0) + 1
+    st["key_runs_max"] = max(st.get("key_runs_max", 0), rects)
+    hist = st.setdefault("key_ub", {})
+    hist[ub] = hist.get(ub, 0) + 1
 
 
 class Writer5:
@@ -152,14 +260,11 @@ def build_local_palette(frames, colors: int, kmeans_iters: int, detail_start=Non
     protected = detail_start < height
     # build_palette берёт каждый 2-й пиксель (a[::2,::2]) и весу требует
     # row уже в его масштабе
-    # Keep neutral ink/antialias colors available even in colorful scenes.
-    neutrals = [(0, 0, 0), (96, 96, 96), (192, 192, 192), (255, 255, 255)] if protected and colors >= 8 else []
     rgbs, _ = core.build_palette(
-        iter(frames), width, height, colors - len(neutrals),
+        iter(frames), width, height, colors,
         max_samples=48, kmeans_iters=kmeans_iters, boost=2,
         boost_mask_fn=(lambda sample_h: max(0, min(sample_h - 1, detail_start // 2))) if protected else None,
     )
-    rgbs = list(rgbs) + neutrals
     pal565_all, snapped = core.snap_to_rgb565(rgbs)
     if protected:
         rgbs = snapped
@@ -207,18 +312,10 @@ def encode_overlays(frames, key, raw_key_band, pal_rgb565, palette, pal_head,
             last_overlay = overlay
             continue
 
-        # Store the least expensive full-size PNG. The second candidate
-        # averages only the upper rows, leaving the subtitle rows intact.
-        png = png_bytes_from_idx(idx, palette)
-        key = idx
-        if detail_start:
-            blocks, _, _ = core.blockify(idx, 2, len(palette), palette, args.block)
-            soft_key = np.repeat(np.repeat(blocks, 2, axis=0), 2, axis=1)
-            soft_key[detail_start:] = idx[detail_start:]
-            soft_png = png_bytes_from_idx(soft_key, palette)
-            if len(soft_png) < len(png):
-                png, key = soft_png, soft_key
-        writer.chunk(core.CHUNK_INLINE_PNG, pal_head + struct.pack("<I", len(png)) + png)
+        # Полный ключ без PNG: верх уплотняется по бюджету, полоса точная.
+        payload, key, ub, rects = rle_key(idx, detail_start, palette, pal_head,
+                                          key_run_budget(args))
+        emit_rle_key(writer, payload, ub, rects)
         last_overlay = b"\x00"
         raw_key_band = None
 
@@ -247,17 +344,20 @@ def encode_gop(frames, writer: Writer5, args, tw: int, th: int):
     rgb565_mask = np.array([248, 252, 248], dtype=np.uint8)
     pal_rgb565 = np.asarray(pal888, dtype=np.uint8) & rgb565_mask
     if getattr(args, 'exact_keys', False):
+        # legacy: точный RGB PNG — картинка на часах, растёт в памяти (README)
         first_rgb = np.asarray(frames[0])
         png = png_bytes(first_rgb)
         if protected:
             # The PNG background can contain colors outside the GOP palette.
             # Track the actual RGB565 pixels until a frame repaints them.
             raw_key_band = first_rgb[detail_start:] & rgb565_mask
+        writer._last_rects = 0
+        writer.chunk(5, pal_head + struct.pack("<I", len(png)) + png)
+        base = idx_frames[0]
     else:
-        png = png_bytes_from_idx(idx_frames[0], pal888)
-    writer._last_rects = 0
-    writer.chunk(5, pal_head + struct.pack("<I", len(png)) + png)
-    base = idx_frames[0]
+        payload, base, ub, rects = rle_key(idx_frames[0], detail_start, pal888,
+                                           pal_head, key_run_budget(args))
+        emit_rle_key(writer, payload, ub, rects)
     if protected:
         encode_overlays(idx_frames[1:], base, raw_key_band, pal_rgb565, pal888, pal_head,
                         dist_lut, writer, args, detail_start)
@@ -339,15 +439,9 @@ def encode_gop(frames, writer: Writer5, args, tw: int, th: int):
             writer.chunk(6, best_block[0])
             base = best_block[2]
         else:
-            png = png_bytes_from_idx(idx, pal888)
-            base = idx
-            blocks, _, _ = core.blockify(idx, 2, len(pal888), pal888, args.block)
-            soft_png = png_bytes_from_idx(blocks, pal888)
-            if len(soft_png) < len(png):
-                png = soft_png
-                base = np.repeat(np.repeat(blocks, 2, axis=0), 2, axis=1)
-            writer._last_rects = 0
-            writer.chunk(5, pal_head + struct.pack("<I", len(png)) + png)
+            payload, base, ub, rects = rle_key(idx, th, pal888, pal_head,
+                                               key_run_budget(args))
+            emit_rle_key(writer, payload, ub, rects)
         frames_since_key = 0
 
     return pal565
@@ -371,7 +465,11 @@ def main() -> None:
     parser.add_argument("--residue-pct", type=float, default=4.5)
     parser.add_argument("--block-err", type=float, default=20.0, help="max mean palette distance for BLOCK keys")
     parser.add_argument("--block", choices=["avg", "mode"], default="avg")
-    parser.add_argument("--exact-keys", action="store_true", help="GOP key = exact RGB frame (larger)")
+    parser.add_argument("--exact-keys", action="store_true",
+                        help="legacy: ключи как точные RGB PNG (картинки на часах, растут в памяти)")
+    parser.add_argument("--key-runs", type=int, default=DEFAULT_KEY_RUNS,
+                        help="сколько прямоугольников можно на верх ключевого кадра на часах "
+                             "(меньше — грубее верх, дешевле ключ)")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--subtitle-band-pct", type=int, default=DEFAULT_SUBTITLE_BAND_PCT,
                         help="preserve fine detail in this bottom percentage of the output frame (0 disables)")
@@ -430,6 +528,11 @@ def main() -> None:
     size = Path(zvd_path).stat().st_size
     print("[2/2] Complete: %d frames, %.2f MiB, ZVD-5" % (total, size / 1048576.0))
     print("     maxRects=%d, maxChunk=%d bytes" % (writer.stats["rects_max"], writer.stats["chunk_max"]))
+    keys = writer.stats.get("keys", 0)
+    if keys:
+        print("     ключей: %d (ub: %s), макс. прямоугольников на ключ: %d"
+              % (keys, dict(sorted(writer.stats.get("key_ub", {}).items())),
+                 writer.stats.get("key_runs_max", 0)))
 
 
 if __name__ == "__main__":

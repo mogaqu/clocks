@@ -283,6 +283,54 @@ class ZvdPreviewDecoder:
                 remaining -= line
             pos = px
 
+    def _apply_segmented_key(self, p: bytes, off: int = 0) -> None:
+        """Ключ как на часах: в overlay-режиме это картинка базового слоя, дельты
+        ложатся поверх прозрачного слоя (255); ключ сбрасывает наложения."""
+        if not self.key_relative_deltas:
+            self._apply_segmented(p, off)
+            return
+        self.base.fill(0)
+        self._apply_segmented(p, off)
+        self.png_base = self.palette[self.base].copy()
+        self.base.fill(255)
+
+    def _apply_segmented(self, p: bytes, off: int = 0) -> None:
+        """Полный ключ ZVD-5 без картинок: [0][ub][u16 split] + ops верха
+        (сетка ub x ub) + ops полосы субтитров (по пикселю). Как на часах."""
+        ub = p[off + 1]
+        split = p[off + 2] | (p[off + 3] << 8)
+        w, h = self.w, self.h
+        if ub < 1 or w % ub or split % ub or split > h:
+            return
+        q = off + 4
+        cols = w // ub
+        up_total = cols * (split // ub)
+        pos = 0
+        while pos < up_total and q + 1 < len(p):
+            cnt, c = p[q], p[q + 1]
+            q += 2
+            left = cnt
+            while left > 0 and pos < up_total:
+                col = pos % cols
+                row = pos // cols
+                line = min(cols - col, left)
+                self.base[row * ub:(row + 1) * ub, col * ub:(col + line) * ub] = c
+                pos += line
+                left -= line
+        band_total = w * (h - split)
+        pos = 0
+        while pos < band_total and q + 1 < len(p):
+            cnt, c = p[q], p[q + 1]
+            q += 2
+            left = cnt
+            while left > 0 and pos < band_total:
+                col = pos % w
+                row = pos // w
+                line = min(w - col, left)
+                self.base[split + row, col:col + line] = c
+                pos += line
+                left -= line
+
     # -- главный цикл ---------------------------------------------------------
     def frames_rgb(self):
         """Генератор RGB-кадров (h, w, 3) uint8 — индексы, развёрнутые палитрой."""
@@ -326,7 +374,10 @@ class ZvdPreviewDecoder:
                     self._apply_delta(p, 10)
             elif ctype == self.CHUNK_BLOCK_PAL:
                 off = self._palette_header(p, 0)
-                self._apply_block(p, off)
+                if off < len(p) and p[off] == 0:
+                    self._apply_segmented_key(p, off)  # полный ключ без картинок (ZVD-5)
+                else:
+                    self._apply_block(p, off)
             elif ctype == self.CHUNK_BLOCK:
                 self._apply_block(p, 0)
             elif ctype == self.CHUNK_DELTA:

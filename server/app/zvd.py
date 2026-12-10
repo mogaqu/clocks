@@ -20,7 +20,8 @@ def inspect_zvd(path: str | os.PathLike, *, calculate_sha256: bool = True) -> di
     """Validate a ZVD file using fixed-size reads and return its metadata.
 
     Legacy type-0/4 chunks are accepted for migration, but new uploads should
-    use type-5 inline PNG chunks so one .zvd file is portable by itself.
+    use type-6 segmented RLE keys (no images on the watch), so one .zvd file is
+    portable by itself.
     ZVD5 adds per-GOP palettes: types 5/6 start with [u16 paletteCount]
     [paletteCount * u16 RGB565] before the PNG/block payload.
     """
@@ -105,7 +106,18 @@ def inspect_zvd(path: str | os.PathLike, *, calculate_sha256: bool = True) -> di
                 rest = payload_size - 2 - pal_count * 2
                 if rest < 2:
                     raise ZvdFormatError("Truncated block chunk")
-                stream.seek(pal_count * 2 + rest, os.SEEK_CUR)
+                body_start = stream.tell() + pal_count * 2
+                stream.seek(body_start)
+                head = stream.read(min(4, rest))
+                if head[0] == 0:
+                    # сегментированный полный ключ: [0][ub][u16 split] — часы строят сетку по нему
+                    if len(head) < 4:
+                        raise ZvdFormatError("Truncated segmented key")
+                    ub = head[1]
+                    split = head[2] | (head[3] << 8)
+                    if ub not in (1, 2, 4, 8) or width % ub or split % ub or split > height:
+                        raise ZvdFormatError("Invalid segmented key grid")
+                stream.seek(body_start + rest)
             else:
                 if chunk_type == 0 and payload_size != 2:
                     raise ZvdFormatError("Legacy PNG reference must be two bytes")

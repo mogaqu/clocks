@@ -77,7 +77,7 @@ class Zvd5EncoderTests(unittest.TestCase):
         glyph = clear.copy()
         glyph.putpixel((16, 55), (255, 255, 255))
         chunks = self.encode_protected([clear, glyph, glyph, clear, clear], max_rects=16)
-        self.assertEqual([kind for kind, _ in chunks], [5, 1, 3, 1, 3])
+        self.assertEqual([kind for kind, _ in chunks], [6, 1, 3, 1, 3])
         self.assertEqual(chunks[3][1], b"\x00")
         x, y, width, height = struct.unpack_from("<HHHH", chunks[1][1], 1)
         self.assertEqual((x, y, width, height), (16, 55, 1, 1))
@@ -89,12 +89,17 @@ class Zvd5EncoderTests(unittest.TestCase):
         for x in range(1, 50, 2):
             draw.point((x, 55), fill=(255, 255, 255))
         chunks = self.encode_protected([clear, glyph, clear], max_rects=16)
-        self.assertEqual([kind for kind, _ in chunks], [5, 5, 5])
-        for (_, payload), frame in zip(chunks, (clear, glyph, clear)):
+        self.assertEqual([kind for kind, _ in chunks], [6, 6, 6])
+        keys = []
+        for _, payload in chunks:
             count = struct.unpack_from("<H", payload)[0]
-            with Image.open(io.BytesIO(payload[6 + count * 2:])) as key:
-                self.assertEqual(key.size, frame.size)
-                np.testing.assert_array_equal(np.asarray(key)[51:], np.asarray(frame)[51:])
+            keys.append(encoder.decode_segmented_key(payload[2 + count * 2:], 80, 64))
+        for key in keys:
+            self.assertEqual(key.shape, (64, 80))
+        # полоса субтитров (строки 51+) точная: белая точка на строке 55 видна,
+        # на пустом кадре её нет
+        self.assertNotEqual(keys[1][55, 1], keys[1][55, 0])
+        np.testing.assert_array_equal(keys[2][55], np.full(80, keys[2][55, 0]))
 
     def encode_protected(self, frames, max_rects):
         args = SimpleNamespace(colors=2, kmeans=0, dither="off", diff_thresh=32,
@@ -115,7 +120,7 @@ class Zvd5EncoderTests(unittest.TestCase):
             pos += 4 + size
         return chunks
 
-    def test_outputs_zvd5_with_gop_palettes_and_rgb_keys(self):
+    def test_outputs_zvd5_with_gop_palettes_and_rle_keys(self):
         with tempfile.TemporaryDirectory(prefix="wristvault-test5-") as directory:
             folder = Path(directory)
             source = folder / "synthetic.avi"
@@ -166,16 +171,62 @@ class Zvd5EncoderTests(unittest.TestCase):
             info = inspect_zvd(output)
             self.assertEqual(info["version"], 5)
             self.assertEqual(info["frames"], 24)
-            self.assertGreater(info["inlinePngChunks"], 0)
+            self.assertEqual(info["inlinePngChunks"], 0)  # ключи без картинок
             self.assertFalse(list(folder.glob("test-video5_kf*.png")))
 
-            # first chunk: INLINE_PNG with GOP palette header + RGB8 PNG
+            # every key chunk is a decodable RLE key with the GOP palette header
             pos = 152
-            chunk_type = data[pos]
-            self.assertEqual(chunk_type, 5)
-            pal_count = struct.unpack_from("<H", data, pos + 4)[0]
-            self.assertGreater(pal_count, 0)
-            png_off = pos + 4 + 2 + pal_count * 2 + 4
-            self.assertEqual(data[png_off : png_off + 8], b"\x89PNG\r\n\x1a\n")
-            bit_depth, color_type = struct.unpack_from(">BB", data, png_off + 24)
-            self.assertEqual((bit_depth, color_type), (8, 2))  # RGB8, watch-friendly
+            key_count = 0
+            while pos < len(data):
+                kind = data[pos]
+                size = int.from_bytes(data[pos + 1:pos + 4], "little")
+                payload = data[pos + 4:pos + 4 + size]
+                pos += 4 + size
+                if kind != 6:
+                    continue
+                pal_count = struct.unpack_from("<H", payload, 0)[0]
+                self.assertGreater(pal_count, 0)
+                body = payload[2 + pal_count * 2:]
+                self.assertEqual(body[0], 0)            # сегментированный ключ
+                self.assertIn(body[1], (1, 2, 4, 8))     # ub верхней части
+                key = encoder.decode_segmented_key(body, 80, 64)
+                self.assertEqual(key.shape, (64, 80))
+                key_count += 1
+            self.assertGreater(key_count, 0)
+
+
+class RleKeyTests(unittest.TestCase):
+    PALETTE = [(0, 0, 0), (255, 255, 255), (200, 40, 40), (40, 200, 40),
+               (40, 40, 200), (120, 120, 120), (240, 200, 60), (10, 90, 160)]
+
+    def test_full_resolution_key_round_trips_exactly(self):
+        rng = np.random.default_rng(1)
+        idx = rng.integers(0, 8, size=(16, 24), dtype=np.uint8)
+        payload, shown, ub, _ = encoder.rle_key(idx, 8, self.PALETTE, b"", budget=10**9)
+        self.assertEqual(ub, 1)
+        np.testing.assert_array_equal(encoder.decode_segmented_key(payload, 24, 16), idx)
+        np.testing.assert_array_equal(shown, idx)
+
+    def test_over_budget_coarsens_upper_rows_and_keeps_subtitles_exact(self):
+        rng = np.random.default_rng(2)
+        idx = rng.integers(0, 8, size=(16, 24), dtype=np.uint8)
+        idx[8:] = np.repeat(rng.integers(0, 2, size=(8, 1), dtype=np.uint8), 24, axis=1)
+        payload, shown, ub, _ = encoder.rle_key(idx, 8, self.PALETTE, b"", budget=20)
+        self.assertGreater(ub, 1)
+        decoded = encoder.decode_segmented_key(payload, 24, 16)
+        np.testing.assert_array_equal(decoded, shown)
+        np.testing.assert_array_equal(decoded[8:], idx[8:])     # полоса точная
+        blocks = decoded[:8].reshape(8 // ub, ub, 24 // ub, ub)
+        self.assertTrue((blocks == blocks[:, :1, :, :1]).all())  # верх — блоки ub x ub
+
+    def test_split_not_aligned_to_block_falls_back_to_pixels(self):
+        idx = np.zeros((16, 24), dtype=np.uint8)
+        idx[:7] = 3
+        payload, _, ub, _ = encoder.rle_key(idx, 7, self.PALETTE, b"", budget=0)
+        self.assertEqual(ub, 1)
+        np.testing.assert_array_equal(encoder.decode_segmented_key(payload, 24, 16), idx)
+
+    def test_key_without_subtitle_band_is_all_upper(self):
+        idx = np.full((16, 24), 5, dtype=np.uint8)
+        payload, _, _, _ = encoder.rle_key(idx, 16, self.PALETTE, b"", budget=10**9)
+        np.testing.assert_array_equal(encoder.decode_segmented_key(payload, 24, 16), idx)

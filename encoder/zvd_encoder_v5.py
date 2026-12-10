@@ -170,20 +170,35 @@ def iter_gif(path, target_fps):
 
 
 def iter_video(path, target_fps):
+    """Кадры ровно target_fps в секунду по времени источника.
+
+    Раньше брали каждый round(orig/target)-й кадр: при 25 fps это каждый
+    4-й, то есть 6.25 fps, а заголовок ZVD писал 6 — ролик на часах шёл не
+    в том темпе, и перемотка «на 30 с» попадала не на 30 с. Теперь выходной
+    кадр k берёт исходный кадр floor(k * orig / target) — частота точная
+    (при orig < target кадры повторяются).
+    """
     import cv2
 
     cap = cv2.VideoCapture(path)
     if not cap.isOpened():
         raise RuntimeError('не могу открыть видео: ' + path)
     orig_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    skip = max(1, round(orig_fps / target_fps)) if orig_fps > target_fps else 1
-    count = 0
+    # целочисленная арифметика (миллигерцы): без накопления ошибки float
+    orig_m = int(round(orig_fps * 1000))
+    tgt_m = int(target_fps) * 1000
+    k = 0      # индекс выходного кадра
+    count = 0  # индекс исходного кадра
     while True:
         ret, frame = cap.read()
         if not ret:
             break
-        if skip <= 1 or count % skip == 0:
-            yield Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        img = None
+        while (k * orig_m) // tgt_m <= count:
+            if img is None:
+                img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            yield img
+            k += 1
         count += 1
     cap.release()
 
