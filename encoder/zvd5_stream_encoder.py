@@ -152,11 +152,14 @@ def build_local_palette(frames, colors: int, kmeans_iters: int, detail_start=Non
     protected = detail_start < height
     # build_palette берёт каждый 2-й пиксель (a[::2,::2]) и весу требует
     # row уже в его масштабе
+    # Keep neutral ink/antialias colors available even in colorful scenes.
+    neutrals = [(0, 0, 0), (96, 96, 96), (192, 192, 192), (255, 255, 255)] if protected and colors >= 8 else []
     rgbs, _ = core.build_palette(
-        iter(frames), width, height, colors,
+        iter(frames), width, height, colors - len(neutrals),
         max_samples=48, kmeans_iters=kmeans_iters, boost=2,
         boost_mask_fn=(lambda sample_h: max(0, min(sample_h - 1, detail_start // 2))) if protected else None,
     )
+    rgbs = list(rgbs) + neutrals
     pal565_all, snapped = core.snap_to_rgb565(rgbs)
     if protected:
         rgbs = snapped
