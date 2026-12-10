@@ -39,15 +39,20 @@ services:
       - key: ENCODER_TIMEOUT_SECONDS
         value: "21600"
       - key: ZVD_FPS
-        value: "6"
+        # 4 fps: player shows each frame in two phases (alpha 128 -> 255),
+        # 8 visible screen updates/s, but a third fewer frames in the file.
+        # The blend gate in player.js is fps < 6, so "6" here returns the old path.
+        value: "4"
       - key: ZVD_WIDTH
         value: "240"
       - key: ZVD_HEIGHT
         value: "160"
       - key: ZVD_COLORS
-        value: "64"
-      - key: ZVD_DIFF_THRESH
+        # 32 colors per GOP: no visible color banding in tests, ~−7% size.
         value: "32"
+      - key: ZVD_DIFF_THRESH
+        # 64 instead of 32: fewer deltas, measured quality not worse (PSNR ~21.3).
+        value: "64"
       - key: ZVD_RESIDUE_PCT
         value: "4.5"
       - key: ZVD_MAX_RECTS
@@ -57,4 +62,6 @@ services:
       - key: ZVD_DITHER
         value: "off"
       - key: ZVD_BLOCK_ERR
+        value: "20"
+      - key: ZVD_SUBTITLE_BAND_PCT
         value: "20"
