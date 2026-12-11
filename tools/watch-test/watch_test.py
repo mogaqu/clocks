@@ -134,6 +134,8 @@ class ZvdPreviewDecoder:
     CHUNK_PAN = 4
     CHUNK_INLINE_PNG = 5
     CHUNK_BLOCK_PAL = 6
+    CHUNK_DELTA_RC = 7   # 1.2.4: дельта на range-кодере
+    CHUNK_KEY_RC = 8     # 1.2.4: полный ключ на range-кодере
 
     def __init__(self, path):
         import numpy as np
@@ -211,6 +213,28 @@ class ZvdPreviewDecoder:
         raise FileNotFoundError(
             "нет внешнего PNG-ключа %s (нужен рядом с .zvd)" % cand
         )
+
+    def _rc(self):
+        """zvd_rc.py лежит рядом с энкодером (ищем так же, как сам энкодер)."""
+        mod = getattr(self, "_rc_mod", None)
+        if mod is None:
+            sys.path.insert(0, str(find_encoder().parent))
+            import zvd_rc  # type: ignore
+
+            mod = self._rc_mod = zvd_rc
+        return mod
+
+    def _apply_delta_rc(self, p: bytes) -> None:
+        for x, y, w, h, c in self._rc().decode_delta_rc(p, self.w, self.h):
+            self.base[y: y + h, x: x + w] = c
+
+    def _apply_key_rc(self, p: bytes, off: int) -> None:
+        img, _runs = self._rc().decode_key_rc(p[off:], self.w, self.h)
+        if self.key_relative_deltas:
+            self.png_base = self.palette[img].copy()
+            self.base.fill(255)
+        else:
+            self.base[:, :] = img
 
     def _apply_delta(self, p: bytes, off: int = 0) -> None:
         import numpy as np  # noqa: F401  (нужен для типов ниже)
@@ -378,6 +402,13 @@ class ZvdPreviewDecoder:
                     self._apply_segmented_key(p, off)  # полный ключ без картинок (ZVD-5)
                 else:
                     self._apply_block(p, off)
+            elif ctype == self.CHUNK_KEY_RC:
+                off = self._palette_header(p, 0)
+                self._apply_key_rc(p, off)
+            elif ctype == self.CHUNK_DELTA_RC:
+                if self.key_relative_deltas:
+                    self.base.fill(255)
+                self._apply_delta_rc(p)
             elif ctype == self.CHUNK_BLOCK:
                 self._apply_block(p, 0)
             elif ctype == self.CHUNK_DELTA:

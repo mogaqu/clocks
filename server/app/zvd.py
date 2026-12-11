@@ -7,9 +7,11 @@ import struct
 from pathlib import Path
 
 MAGICS = {b"ZVD4": 4, b"ZVD5": 5}
-CHUNK_TYPES = {0, 1, 2, 3, 4, 5, 6}
+CHUNK_TYPES = {0, 1, 2, 3, 4, 5, 6, 7, 8}
 INLINE_PNG = 5
 BLOCK_WITH_PALETTE = 6
+DELTA_RC = 7   # дельта на range-кодере (плеер 1.2.4+)
+KEY_RC = 8     # полный ключ на range-кодере с заголовком палитры (плеер 1.2.4+)
 
 
 class ZvdFormatError(ValueError):
@@ -118,7 +120,32 @@ def inspect_zvd(path: str | os.PathLike, *, calculate_sha256: bool = True) -> di
                     if ub not in (1, 2, 4, 8) or width % ub or split % ub or split > height:
                         raise ZvdFormatError("Invalid segmented key grid")
                 stream.seek(body_start + rest)
+            elif chunk_type == KEY_RC:
+                if version != 5:
+                    raise ZvdFormatError("Range-coded key requires ZVD5")
+                raw_count = stream.read(2)
+                if len(raw_count) != 2:
+                    raise ZvdFormatError("Truncated key palette header")
+                pal_count = struct.unpack("<H", raw_count)[0]
+                if pal_count > 64:
+                    raise ZvdFormatError("Key palette is too large")
+                rest = payload_size - 2 - pal_count * 2
+                if rest < 4:
+                    raise ZvdFormatError("Truncated range-coded key")
+                body_start = stream.tell() + pal_count * 2
+                stream.seek(body_start)
+                head = stream.read(3)
+                ub = head[0]
+                split = head[1] | (head[2] << 8)
+                if ub not in (1, 2, 4, 8) or width % ub or split % ub or split > height:
+                    raise ZvdFormatError("Invalid range-coded key grid")
+                stream.seek(body_start + rest)
             else:
+                if chunk_type == DELTA_RC:
+                    if version != 5:
+                        raise ZvdFormatError("Range-coded delta requires ZVD5")
+                    if payload_size < 1:
+                        raise ZvdFormatError("Empty range-coded delta")
                 if chunk_type == 0 and payload_size != 2:
                     raise ZvdFormatError("Legacy PNG reference must be two bytes")
                 if chunk_type == 1 and payload_size < 1:

@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from encoder import zvd5_stream_encoder as encoder
+from encoder import zvd_rc as rcodec
 from server.app.zvd import inspect_zvd
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -103,7 +104,8 @@ class Zvd5EncoderTests(unittest.TestCase):
 
     def encode_protected(self, frames, max_rects):
         args = SimpleNamespace(colors=2, kmeans=0, dither="off", diff_thresh=32,
-                               residue_pct=4.5, max_rects=max_rects, regions=6, band_gap=3, block="avg")
+                               residue_pct=4.5, max_rects=max_rects, regions=6, band_gap=3, block="avg",
+                               legacy_ops=True)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "test.zvd"
             writer = encoder.Writer5(path)
@@ -182,14 +184,14 @@ class Zvd5EncoderTests(unittest.TestCase):
                 size = int.from_bytes(data[pos + 1:pos + 4], "little")
                 payload = data[pos + 4:pos + 4 + size]
                 pos += 4 + size
-                if kind != 6:
+                self.assertNotIn(kind, (1, 6))           # по умолчанию — компактные 7/8
+                if kind != 8:
                     continue
                 pal_count = struct.unpack_from("<H", payload, 0)[0]
                 self.assertGreater(pal_count, 0)
                 body = payload[2 + pal_count * 2:]
-                self.assertEqual(body[0], 0)            # сегментированный ключ
-                self.assertIn(body[1], (1, 2, 4, 8))     # ub верхней части
-                key = encoder.decode_segmented_key(body, 80, 64)
+                self.assertIn(body[0], (1, 2, 4, 8))     # ub верхней части
+                key, _runs = rcodec.decode_key_rc(body, 80, 64)
                 self.assertEqual(key.shape, (64, 80))
                 key_count += 1
             self.assertGreater(key_count, 0)

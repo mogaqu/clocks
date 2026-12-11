@@ -15,6 +15,10 @@
 - нижняя полоса по умолчанию сохраняет чёткие субтитры: без сглаживания
   при подгонке, дизеринга, пропущенных изменений и снижения разрешения.
 
+1.2.4: ключи и дельты по умолчанию пишутся компактными чанками типов 8 и 7
+(адаптивный range-кодер, см. zvd_rc.py): тот же кадр на часах, файл в 2.5-2.8
+раза меньше. --legacy-ops возвращает типы 6 и 1 (плоский RLE).
+
 Формат ZVD5: фиксированный заголовок 152 байта (24 + 64*2, палитра
 первого GOP + нулевой хвост), чанки как в ZVD4 плюс тип 6 = BLOCK
 с заголовком палитры [u16 palCount][палитра]. Тело типа 6 либо обычный
@@ -40,8 +44,10 @@ from PIL import Image
 
 try:
     import zvd_encoder_v5 as core
+    import zvd_rc as rcodec
 except ModuleNotFoundError:  # imported as encoder.zvd5_stream_encoder in tests
     from . import zvd_encoder_v5 as core
+    from . import zvd_rc as rcodec
 
 try:
     import cv2
@@ -96,7 +102,7 @@ def key_run_budget(args) -> int:
     return int(getattr(args, "key_runs", DEFAULT_KEY_RUNS))
 
 
-def rle_key(idx, split, palette, pal_head, budget):
+def rle_key(idx, split, palette, pal_head, budget, rc=False):
     """Полный ключевой кадр без PNG: сегментированный чанк типа 6.
 
     Тело: [0][ub][u16 split] + ops верхней части (сетка ub x ub, строки
@@ -104,6 +110,9 @@ def rle_key(idx, split, palette, pal_head, budget):
     Верх берётся самым мелким ub из KEY_UPPER_BLOCKS, при котором его
     прямоугольников не больше budget; если ни один не влезает — самый
     грубый. Полоса всегда точная.
+
+    rc=True пишет тот же ключ чанком типа 8 (range-кодер, см. zvd_rc.py) —
+    в 2-3 раза короче, картинка на часах та же; иначе тип 6 (плоский RLE).
 
     Возвращает (payload, shown, ub, rects): shown — то, что увидят часы;
     дельты следующих кадров строятся относительно него.
@@ -134,7 +143,10 @@ def rle_key(idx, split, palette, pal_head, budget):
 
     shown_up = grid if ub == 1 else np.repeat(np.repeat(grid, ub, axis=0), ub, axis=1)
     shown = np.vstack([shown_up, band]) if band.shape[0] else shown_up
-    payload = pal_head + bytes([0, ub]) + struct.pack("<H", split) + ops_up + ops_band
+    if rc:
+        payload = pal_head + rcodec.key_body(ub, split, grid, band, len(palette))
+    else:
+        payload = pal_head + bytes([0, ub]) + struct.pack("<H", split) + ops_up + ops_band
     return payload, np.ascontiguousarray(shown, dtype=np.uint8), ub, rects_up + rects_band
 
 
@@ -182,11 +194,25 @@ def decode_segmented_key(body: bytes, w: int, h: int) -> np.ndarray:
     return out
 
 
-def emit_rle_key(writer, payload, ub, rects):
+def use_rc(args) -> bool:
+    """Компактные чанки 7/8 по умолчанию; --legacy-ops возвращает типы 1/6."""
+    return not getattr(args, "legacy_ops", False)
+
+
+def emit_delta(writer, payload, args, width, height, palette_count):
+    """Пишет дельту: тип 7 (rc) или тип 1 (плоские ops)."""
+    if use_rc(args):
+        writer.chunk(rcodec.CHUNK_DELTA_RC,
+                     rcodec.delta_to_rc(payload, width, height, palette_count))
+    else:
+        writer.chunk(core.CHUNK_DELTA, payload)
+
+
+def emit_rle_key(writer, payload, ub, rects, ctype=6):
     """Пишет ключ типа 6; его прямоугольники не идут в maxRects заголовка:
     часы рисуют ключ на канвасе, пул виджетов нужен только дельтам."""
     writer._last_rects = 0
-    writer.chunk(6, payload)
+    writer.chunk(ctype, payload)
     st = writer.stats
     st["keys"] = st.get("keys", 0) + 1
     st["key_runs_max"] = max(st.get("key_runs_max", 0), rects)
@@ -210,7 +236,7 @@ class Writer5:
         if size:
             self.f.write(payload)
         self.stats["chunk_max"] = max(self.stats["chunk_max"], size)
-        if ctype in (1, 2, 6):
+        if ctype in (1, 2, 6, 7):
             self.stats["rects_max"] = max(self.stats["rects_max"], self._last_rects)
 
     def finish(self, w, h, fps, frames, first_pal565, *, overlay_deltas=False) -> None:
@@ -308,14 +334,14 @@ def encode_overlays(frames, key, raw_key_band, pal_rgb565, palette, pal_head,
             continue
         if overlay is not None:
             writer._last_rects = rects
-            writer.chunk(core.CHUNK_DELTA, overlay)
+            emit_delta(writer, overlay, args, key.shape[1], key.shape[0], len(palette))
             last_overlay = overlay
             continue
 
         # Полный ключ без PNG: верх уплотняется по бюджету, полоса точная.
         payload, key, ub, rects = rle_key(idx, detail_start, palette, pal_head,
-                                          key_run_budget(args))
-        emit_rle_key(writer, payload, ub, rects)
+                                          key_run_budget(args), rc=use_rc(args))
+        emit_rle_key(writer, payload, ub, rects, 8 if use_rc(args) else 6)
         last_overlay = b"\x00"
         raw_key_band = None
 
@@ -356,8 +382,8 @@ def encode_gop(frames, writer: Writer5, args, tw: int, th: int):
         base = idx_frames[0]
     else:
         payload, base, ub, rects = rle_key(idx_frames[0], detail_start, pal888,
-                                           pal_head, key_run_budget(args))
-        emit_rle_key(writer, payload, ub, rects)
+                                           pal_head, key_run_budget(args), rc=use_rc(args))
+        emit_rle_key(writer, payload, ub, rects, 8 if use_rc(args) else 6)
     if protected:
         encode_overlays(idx_frames[1:], base, raw_key_band, pal_rgb565, pal888, pal_head,
                         dist_lut, writer, args, detail_start)
@@ -412,7 +438,7 @@ def encode_gop(frames, writer: Writer5, args, tw: int, th: int):
                 break  # дельта слишком дырявая — ниже BLOCK/PNG
             payload = core.delta_payload(parts)
             writer._last_rects = rects
-            writer.chunk(core.CHUNK_DELTA, payload)
+            emit_delta(writer, payload, args, tw, th, len(pal888))
             base = simulated
             frames_since_key += 1
             emitted = True
@@ -440,8 +466,8 @@ def encode_gop(frames, writer: Writer5, args, tw: int, th: int):
             base = best_block[2]
         else:
             payload, base, ub, rects = rle_key(idx, th, pal888, pal_head,
-                                               key_run_budget(args))
-            emit_rle_key(writer, payload, ub, rects)
+                                               key_run_budget(args), rc=use_rc(args))
+            emit_rle_key(writer, payload, ub, rects, 8 if use_rc(args) else 6)
         frames_since_key = 0
 
     return pal565
@@ -470,6 +496,9 @@ def main() -> None:
     parser.add_argument("--key-runs", type=int, default=DEFAULT_KEY_RUNS,
                         help="сколько прямоугольников можно на верх ключевого кадра на часах "
                              "(меньше — грубее верх, дешевле ключ)")
+    parser.add_argument("--legacy-ops", action="store_true",
+                        help="старые чанки 1/6 (плоский RLE, 2-3 раза больше). По умолчанию — "
+                             "компактные 7/8 (range-кодер), для них нужен плеер 1.2.4+")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--subtitle-band-pct", type=int, default=DEFAULT_SUBTITLE_BAND_PCT,
                         help="preserve fine detail in this bottom percentage of the output frame (0 disables)")
